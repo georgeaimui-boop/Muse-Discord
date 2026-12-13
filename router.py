@@ -31,6 +31,7 @@ import sys
 from collections import deque
 
 import aiohttp
+import aiohttp.web
 import discord
 
 OWNER_ID = int(os.environ.get("OWNER_ID", "387225093249433600"))
@@ -46,6 +47,7 @@ if not AGENTS:
     sys.exit(1)
 
 seen = deque(maxlen=1000)
+last_signal = {"id": 0, "at": ""}
 seen_set = set()
 
 
@@ -172,6 +174,8 @@ def make_client(agent):
             prompt = prompt.replace(mention, "")
         prompt = prompt.strip() or "（冇任務內容）"
 
+        last_signal["id"] = message.id
+        last_signal["at"] = message.created_at.isoformat()
         try:
             await message.add_reaction("👀")
         except discord.HTTPException:
@@ -209,8 +213,19 @@ async def start_agent(client, agent):
         raise
 
 
+async def signal_handler(request):
+    return aiohttp.web.json_response(last_signal)
+
+
 async def main():
     clients = [make_client(a) for a in AGENTS]
+    app = aiohttp.web.Application()
+    app.router.add_get("/signal", signal_handler)
+    runner = aiohttp.web.AppRunner(app)
+    await runner.setup()
+    port = int(os.environ.get("PORT", "8080"))
+    await aiohttp.web.TCPSite(runner, "0.0.0.0", port).start()
+    print(f"訊號端點已開：/signal port {port}", flush=True)
     await asyncio.gather(*(
         start_agent(c, a) for c, a in zip(clients, AGENTS)))
 
