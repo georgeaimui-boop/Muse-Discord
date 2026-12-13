@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""
+Discord AI Server 路由器（零 token 即時監聽）
+
+設計鐵律：監聽、路由、狀態反應全部零 LLM token。
+只有被指派嘅 agent 處理任務嗰陣，先可能用 token。
+
+做法：一個 Railway service 同時登入所有 agent bot，
+每個 bot 用 Discord Gateway 長連線即時收訊息（唔輪詢）。
+用戶 mention 邊個 bot，任務就路由俾邊個 agent 嘅大腦：
+  - forward_url：POST 事件 JSON 去 agent 系統，回傳 {"reply": "..."}
+  - agent_cmd：執行指令，stdout 做回覆
+  - echo：測試模式，回覆「收到任務：...」，零 token
+冇設定大腦就自動用 echo，方便先實測監聽。
+
+Railway Variables：
+  AGENTS_JSON   必填。JSON 陣列，每個 agent 一項：
+                [{"name":"M01","token":"...","channels":["頻道ID"],
+                  "forward_url":"http://..."}]
+                channels 空陣列 = 所有頻道都聽
+                token 只放 Variables，唔好入 GitHub
+  OWNER_ID      預設 lovetaxi 387225093249433600，只認佢指派
+  TASK_TIMEOUT  預設 300 秒
+"""
+
+import asyncio
+import json
+import os
+import shlex
+import sys
+from collections import deque
+
+import aiohttp
+import discord
+
+OWNER_ID = int(os.environ.get("OWNER_ID", "387225093249433600"))
+TASK_TIMEOUT = int(os.environ.get("TASK_TIMEOUT", "300"))
+
+try:
+    AGENTS = json.loads(os.environ.get("AGENTS_JSON", "[]"))
+except ValueError as e:
+    print(f"錯誤：AGENTS_JSON 唔係有效 JSON：{e}", file=sys.stderr, flush=True)
+    sys.exit(1)
+if not AGENTS:
+    print("錯誤：未設定 AGENTS_JSON。", file=sys.stderr, flush=True)
+    sys.exit(1)
+
+seen = deque(maxlen=1000)
+seen_set = set()
+
+
+def already_seen(agent_name, message_id):
+    # 按 agent 分開計：同一訊息 mention 多個 agent 時，
+    # 每個被 mention 嘅 agent 都要收到任務，唔可以俾第一個食晒。
+    key = (agent_name, message_id)
+    if key in seen_set:
+        return True
+    if len(seen) == seen.maxlen:
+        seen_set.discard(seen[0])
+    seen.append(key)
+    seen_set.add(key)
+    return False
+
+
+def split_chunks(text, limit=1900):
+    chunks = []
+    while len(text) > limit:
+        cut = text.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        chunks.append(text[:cut])
+        text = text[cut:].lstrip("\n")
+    if text:
+        chunks.append(text)
+    return chunks or ["（冇回覆內容）"]
+
+
+async def run_brain(agent, prompt, message):
+    """唯一可能用 token 嘅地方：agent 大腦處理任務。"""
+    if agent.get("forward_url"):
+        payload = {
+            "type": "discord_task",
+            "agent": agent["name"],
+            "content": prompt,
+            "author_id": str(message.author.id),
+            "author_name": message.author.name,
+            "channel_id": str(message.channel.id),
+            "message_id": str(message.id),
+        }
+        headers = {"Content-Type": "application/json"}
+        if agent.get("forward_secret"):
+            headers["X-Forward-Secret"] = agent["forward_secret"]
+        timeout = aiohttp.ClientTimeout(total=TASK_TIMEOUT)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(agent["forward_url"], json=payload,
+                                    headers=headers) as resp:
+                text = (await resp.text()).strip()
+                if resp.status != 200:
+                    raise RuntimeError(f"agent 系統回覆 HTTP {resp.status}：{text[:300]}")
+        if text.startswith("{"):
+            try:
+                data = json.loads(text)
+                for key in ("reply", "content", "message", "answer"):
+                    if data.get(key):
+                        return str(data[key]).strip()
+            except ValueError:
+                pass
+        if not text:
+            raise RuntimeError("agent 系統冇回覆內容")
+        return text
+
+    if agent.get("agent_cmd"):
+        cmd = agent["agent_cmd"]
+        if "{content}" in cmd:
+            cmd = cmd.format(content=shlex.quote(prompt))
+            stdin_data = None
+        else:
+            stdin_data = prompt.encode("utf-8")
+        proc = await asyncio.create_subprocess_shell(
+            cmd,
+            stdin=asyncio.subprocess.PIPE if stdin_data else None,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(stdin_data),
+                                              TASK_TIMEOUT)
+        except asyncio.TimeoutError:
+            proc.kill()
+            raise RuntimeError(f"agent 指令逾時（{TASK_TIMEOUT} 秒）")
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"agent 指令失敗（exit {proc.returncode}）："
+                f"{err.decode('utf-8', 'replace')[:300]}")
+        answer = out.decode("utf-8", "replace").strip()
+        if not answer:
+            raise RuntimeError("agent 指令冇輸出")
+        return answer
+
+    # echo 測試大腦：零 token
+    return f"收到任務：{prompt}"
+
+
+def make_client(agent):
+    intents = discord.Intents.default()
+    intents.message_content = True
+    client = discord.Client(intents=intents)
+    channels = {str(c) for c in agent.get("channels", [])}
+
+    @client.event
+    async def on_ready():
+        print(f"[{agent['name']}] 已登入 {client.user}，即時監聽中",
+              flush=True)
+
+    @client.event
+    async def on_message(message):
+        # 以下全部係零 token 嘅過濾同路由，唔叫 AI
+        if message.author.bot:
+            return
+        if message.author.id != OWNER_ID:
+            return
+        if channels and str(message.channel.id) not in channels:
+            return
+        if client.user is None or client.user.id not in {
+                m.id for m in message.mentions}:
+            return
+        if already_seen(agent["name"], message.id):
+            return
+
+        prompt = message.content
+        for mention in (f"<@{client.user.id}>", f"<@!{client.user.id}>"):
+            prompt = prompt.replace(mention, "")
+        prompt = prompt.strip() or "（冇任務內容）"
+
+        try:
+            await message.add_reaction("👀")
+        except discord.HTTPException:
+            pass
+        try:
+            async with message.channel.typing():
+                answer = await run_brain(agent, prompt, message)
+            first = True
+            for chunk in split_chunks(answer):
+                if first:
+                    await message.reply(chunk)
+                    first = False
+                else:
+                    await message.channel.send(chunk)
+            try:
+                await message.add_reaction("✅")
+            except discord.HTTPException:
+                pass
+        except Exception as e:
+            try:
+                await message.reply(f"❌ 處理失敗：{e}")
+                await message.add_reaction("❌")
+            except discord.HTTPException:
+                pass
+
+    return client
+
+
+async def start_agent(client, agent):
+    try:
+        await client.start(agent["token"])
+    except Exception as e:
+        print(f"[{agent['name']}] 登入失敗：{type(e).__name__}: {e}",
+              file=sys.stderr, flush=True)
+        raise
+
+
+async def main():
+    clients = [make_client(a) for a in AGENTS]
+    await asyncio.gather(*(
+        start_agent(c, a) for c, a in zip(clients, AGENTS)))
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
