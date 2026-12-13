@@ -223,7 +223,7 @@ async def main():
     app.router.add_get("/signal", signal_handler)
     runner = aiohttp.web.AppRunner(app)
     await runner.setup()
-    port = int(os.environ.get("PORT", "8080"))
+    port = 8080
     await aiohttp.web.TCPSite(runner, "0.0.0.0", port).start()
     print(f"訊號端點已開：/signal port {port}", flush=True)
     await asyncio.gather(*(
