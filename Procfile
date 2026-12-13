@@ -1,1 +1,1 @@
-worker: python router.py
+web: python router.py
