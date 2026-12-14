@@ -49,6 +49,10 @@ if not AGENTS:
 
 seen = deque(maxlen=1000)
 last_signal = {"id": 0, "at": "", "agent": "", "channel": ""}
+signals = deque(maxlen=50)      # 訊號隊列：多個 agent 同時有任務唔會互相覆蓋
+pending = []                    # 接力等候：等前一個 agent 正式回覆先放行
+agent_ids = {}                  # agent 名 -> bot id（登入後填）
+relay_seen = set()              # 已處理接力安排嘅訊息，避免每個 client 重複排
 seen_set = set()
 
 
@@ -152,13 +156,38 @@ def make_client(agent):
 
     @client.event
     async def on_ready():
+        agent_ids[agent["name"]] = client.user.id
         print(f"[{agent['name']}] 已登入 {client.user}，即時監聽中",
               flush=True)
+
+    def emit_signal(name, message):
+        sig = {"id": message.id, "at": message.created_at.isoformat(),
+               "agent": name, "channel": str(message.channel.id)}
+        signals.append(sig)
+        last_signal.update(sig)
+        print(f"[signal] {name} 任務 {message.id}", flush=True)
 
     @client.event
     async def on_message(message):
         # 以下全部係零 token 嘅過濾同路由，唔叫 AI
         if message.author.bot:
+            # agent 正式回覆（唔係「收到，處理中」）出現：
+            # 放行等緊佢嘅接力任務
+            if message.content.startswith("收到，處理中"):
+                return
+            for name, bid in list(agent_ids.items()):
+                if message.author.id == bid:
+                    for item in list(pending):
+                        if (item["wait_for"] == name and
+                                item["channel"] == str(message.channel.id)):
+                            pending.remove(item)
+                            sig = {"id": item["id"], "at": item["at"],
+                                   "agent": item["agent"],
+                                   "channel": item["channel"]}
+                            signals.append(sig)
+                            last_signal.update(sig)
+                            print(f"[relay] 放行 {item['agent']} 任務 {item['id']}",
+                                  flush=True)
             return
         if message.author.id != OWNER_ID:
             return
@@ -178,10 +207,37 @@ def make_client(agent):
         # 訊號要寫明邊個 agent 被 mention：多個 agent 共用同一條
         # /signal 時，各自嘅檢查程式先可以只叫醒自己嗰個，
         # 唔會俾其他 agent 嘅任務白白叫醒、用 token。
-        last_signal["id"] = message.id
-        last_signal["at"] = message.created_at.isoformat()
-        last_signal["agent"] = agent["name"]
-        last_signal["channel"] = str(message.channel.id)
+        # 接力安排（只安排一次）：同一訊息 mention 多個 agent，
+        # 第一個即刻開工，其餘等前一個正式回覆先放行；
+        # 單一 mention 但寫明等其他 agent 回覆，亦排隊等。
+        mentioned = [n for n, bid in agent_ids.items()
+                     if bid in {m.id for m in message.mentions}]
+        mentioned.sort(key=lambda n: message.content.find(str(agent_ids[n])))
+        if message.id not in relay_seen:
+            relay_seen.add(message.id)
+            if len(mentioned) > 1:
+                for prev, cur in zip(mentioned, mentioned[1:]):
+                    pending.append({"id": message.id,
+                                    "at": message.created_at.isoformat(),
+                                    "agent": cur, "wait_for": prev,
+                                    "channel": str(message.channel.id)})
+            elif len(mentioned) == 1 and any(
+                    k in message.content for k in
+                    ("回覆後", "答完", "根據上面", "等佢", "等M", "等 M")):
+                others = [n for n in agent_ids if n != mentioned[0] and
+                          (n in message.content or n[-3:] in message.content)]
+                if others:
+                    pending.append({"id": message.id,
+                                    "at": message.created_at.isoformat(),
+                                    "agent": mentioned[0],
+                                    "wait_for": others[0],
+                                    "channel": str(message.channel.id)})
+        if any(i["id"] == message.id and i["agent"] == agent["name"]
+               for i in pending):
+            print(f"[relay] {agent['name']} 任務 {message.id} 等候接力",
+                  flush=True)
+        else:
+            emit_signal(agent["name"], message)
         try:
             await message.add_reaction("👀")
         except discord.HTTPException:
@@ -229,7 +285,11 @@ async def start_agent(client, agent):
 
 
 async def signal_handler(request):
-    return aiohttp.web.json_response(last_signal)
+    out = dict(last_signal)
+    out["signals"] = list(signals)
+    out["pending"] = [{"id": i["id"], "agent": i["agent"],
+                       "wait_for": i["wait_for"]} for i in pending]
+    return aiohttp.web.json_response(out)
 
 
 async def main():
