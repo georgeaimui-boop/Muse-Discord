@@ -42,6 +42,27 @@ import aiohttp.web
 import discord
 
 OWNER_ID = int(os.environ.get("OWNER_ID", "387225093249433600"))
+# 額外授權用戶：只准喺指定頻道指派任務。格式：
+# [{"id":"用戶ID","channels":["頻道ID"]}]，channels 空 = 所有頻道。
+try:
+    EXTRA_USERS = json.loads(os.environ.get(
+        "EXTRA_USERS_JSON",
+        '[{"id":"1583448120031707169",'
+        '"channels":["1582003975786336286"]}]',
+    ))
+except ValueError:
+    EXTRA_USERS = []
+
+
+def user_authorized(user_id, channel_id):
+    if user_id == OWNER_ID:
+        return True
+    for entry in EXTRA_USERS:
+        if str(entry.get("id")) != str(user_id):
+            continue
+        allowed = [str(c) for c in entry.get("channels") or []]
+        return not allowed or str(channel_id) in allowed
+    return False
 TASK_TIMEOUT = int(os.environ.get("TASK_TIMEOUT", "300"))
 STATUS_NOTICE_SECONDS = tuple(sorted({
     int(os.environ.get("STATUS_FIRST_SECONDS", "120")),
@@ -340,7 +361,7 @@ def make_client(agent):
                     print(f"[relay] 放行 {item['agent']} 任務 {item['id']}",
                           flush=True)
             return
-        if message.author.id != OWNER_ID:
+        if not user_authorized(message.author.id, message.channel.id):
             return
         if channels and str(message.channel.id) not in channels:
             return
